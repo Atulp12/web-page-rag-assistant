@@ -57,6 +57,154 @@ def test_service_requires_ingestion_before_a_question():
         functions.WebpageRAGService().ask("What is this page about?")
 
 
+@pytest.mark.parametrize("provider", ["qdrant", "chroma"])
+def test_create_vector_store_selects_configured_backend(monkeypatch, provider):
+    calls = []
+    builder_name = f"create_{provider}_vector_store"
+    monkeypatch.setattr(
+        functions,
+        builder_name,
+        lambda chunks, settings: calls.append((chunks, settings)) or "store",
+    )
+    chunks = [Document(page_content="chunk")]
+    settings = functions.RAGSettings(vector_store_provider=provider)
+
+    result = functions.create_vector_store(chunks, settings)
+
+    assert result == "store"
+    assert calls == [(chunks, settings)]
+
+
+def test_create_vector_store_defaults_to_qdrant(monkeypatch):
+    monkeypatch.setattr(functions, "create_qdrant_vector_store", lambda chunks, settings: "qdrant")
+
+    assert functions.create_vector_store([Document(page_content="chunk")]) == "qdrant"
+
+
+def test_create_vector_store_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="vector_store_provider"):
+        functions.create_vector_store(
+            [Document(page_content="chunk")],
+            functions.RAGSettings(vector_store_provider="unknown"),
+        )
+
+
+@pytest.mark.parametrize("builder_name", ["create_qdrant_vector_store", "create_chroma_vector_store"])
+def test_vector_store_builders_reject_empty_chunks(builder_name):
+    with pytest.raises(ValueError, match="without document chunks"):
+        getattr(functions, builder_name)([])
+
+
+def test_create_qdrant_vector_store_uses_dense_and_sparse_embeddings(monkeypatch):
+    calls = {}
+
+    class FakeEmbeddings:
+        def __init__(self, **kwargs):
+            calls["dense_model"] = kwargs["model"]
+
+    class FakeSparseEmbeddings:
+        def __init__(self, **kwargs):
+            calls["sparse_model"] = kwargs["model_name"]
+
+    monkeypatch.setattr(functions, "OllamaEmbeddings", FakeEmbeddings)
+    monkeypatch.setattr(functions, "FastEmbedSparse", FakeSparseEmbeddings)
+    monkeypatch.setattr(
+        functions.QdrantVectorStore,
+        "from_documents",
+        lambda **kwargs: calls.update(kwargs) or "qdrant-store",
+    )
+    chunks = [Document(page_content="chunk")]
+    settings = functions.RAGSettings(embedding_model="test-embeddings")
+
+    result = functions.create_qdrant_vector_store(chunks, settings)
+
+    assert result == "qdrant-store"
+    assert calls["dense_model"] == "test-embeddings"
+    assert calls["sparse_model"] == "Qdrant/bm25"
+    assert calls["documents"] == chunks
+    assert calls["retrieval_mode"] == functions.RetrievalMode.HYBRID
+
+
+def test_create_chroma_vector_store_uses_dense_embeddings(monkeypatch):
+    calls = {}
+
+    class FakeEmbeddings:
+        def __init__(self, **kwargs):
+            calls["model"] = kwargs["model"]
+
+    monkeypatch.setattr(functions, "OllamaEmbeddings", FakeEmbeddings)
+    monkeypatch.setattr(
+        functions.Chroma,
+        "from_documents",
+        lambda **kwargs: calls.update(kwargs) or "chroma-store",
+    )
+    chunks = [Document(page_content="chunk")]
+    settings = functions.RAGSettings(embedding_model="test-embeddings")
+
+    result = functions.create_chroma_vector_store(chunks, settings)
+
+    assert result == "chroma-store"
+    assert calls["model"] == "test-embeddings"
+    assert calls["documents"] == chunks
+    assert "sparse_embedding" not in calls
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_class", "model_name"),
+    [
+        ("groq", "ChatGroq", "chat_model_cloud"),
+        ("ollama", "ChatOllama", "chat_model"),
+    ],
+)
+def test_build_rag_chain_selects_configured_provider(monkeypatch, provider, model_class, model_name):
+    calls = {}
+
+    class FakeVectorStore:
+        def as_retriever(self, search_kwargs):
+            calls["search_kwargs"] = search_kwargs
+            return "retriever"
+
+    class FakeModel:
+        def __init__(self, **kwargs):
+            calls["model_kwargs"] = kwargs
+
+    monkeypatch.setattr(functions, model_class, FakeModel)
+    monkeypatch.setattr(
+        functions,
+        "create_stuff_documents_chain",
+        lambda llm, prompt: calls.update(llm=llm, prompt=prompt) or "answer_chain",
+    )
+    monkeypatch.setattr(
+        functions,
+        "create_retrieval_chain",
+        lambda retriever, answer_chain: (retriever, answer_chain),
+    )
+    settings = functions.RAGSettings(chat_provider=provider, retrieved_documents=3)
+
+    result = functions.build_rag_chain(FakeVectorStore(), settings=settings)
+
+    assert result == ("retriever", "answer_chain")
+    assert calls["search_kwargs"] == {"k": 3}
+    assert calls["model_kwargs"]["model"] == getattr(settings, model_name)
+    assert "{context}" in calls["prompt"].messages[0].prompt.template
+    assert "{input}" in calls["prompt"].messages[0].prompt.template
+
+
+def test_build_rag_chain_defaults_to_groq(monkeypatch):
+    called = []
+    monkeypatch.setattr(functions, "build_groq_rag_chain", lambda store, settings: called.append("groq"))
+
+    result = functions.build_rag_chain(object())
+
+    assert called == ["groq"]
+    assert result is None
+
+
+def test_build_rag_chain_rejects_unknown_provider():
+    with pytest.raises(ValueError, match="chat_provider"):
+        functions.build_rag_chain(object(), settings=functions.RAGSettings(chat_provider="unknown"))
+
+
 class FakeResponse:
     def __init__(self, content, content_type="text/html; charset=utf-8"):
         self.content = content

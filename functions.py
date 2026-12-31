@@ -1,9 +1,8 @@
 """Backend services for the Web Page RAG Assistant.
-
-This module contains no Streamlit code, so it can later be reused by FastAPI.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import socket
 from dataclasses import dataclass
@@ -19,6 +18,8 @@ from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_groq import ChatGroq
+from langchain_qdrant import QdrantVectorStore,FastEmbedSparse,RetrievalMode
 
 
 class UrlValidationError(ValueError):
@@ -33,11 +34,14 @@ class WebpageLoadError(RuntimeError):
 class RAGSettings:
     chunk_size: int = 1000
     chunk_overlap: int = 100
-    retrieved_documents: int = 3
+    retrieved_documents: int = 5
     request_timeout_seconds: int = 15
     max_page_bytes: int = 2_000_000
     embedding_model: str = "nomic-embed-text"
     chat_model: str = "llama3.2:1b"
+    chat_model_cloud: str = "qwen/qwen3.8-27b"
+    chat_provider: str = "groq"
+    vector_store_provider: str = "qdrant"
 
 
 def validate_url(raw_url: str) -> str:
@@ -130,34 +134,104 @@ def _request(url: str, settings: RAGSettings):
 def split_documents(documents: Iterable[Document], settings: RAGSettings | None = None) -> list[Document]:
     settings = settings or RAGSettings()
     splitter = RecursiveCharacterTextSplitter(chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
-    return splitter.split_documents(list(documents))
+    chunks = splitter.split_documents(list(documents))
+    for index, chunk in enumerate(chunks):
+        identity = f"{chunk.metadata.get('source', '')}\0{index}\0{chunk.page_content}"
+        chunk.metadata["chunk_id"] = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return chunks
 
 
-def create_vector_store(chunks: list[Document], settings: RAGSettings | None = None) -> Chroma:
+def create_qdrant_vector_store(
+    chunks: list[Document], settings: RAGSettings | None = None
+) -> QdrantVectorStore:
+    """Create the default hybrid dense and sparse Qdrant index."""
+    if not chunks:
+        raise ValueError("Cannot create a vector store without document chunks.")
+    settings = settings or RAGSettings()
+    dense_embeddings = OllamaEmbeddings(model=settings.embedding_model)
+    sparse_embeddings = FastEmbedSparse(model_name="Qdrant/bm25")
+    return QdrantVectorStore.from_documents(
+        documents=chunks,
+        embedding=dense_embeddings,
+        sparse_embedding=sparse_embeddings,
+        url="http://localhost:6333",
+        collection_name="web_page_rag",
+        retrieval_mode=RetrievalMode.HYBRID,
+    )
+
+
+def create_chroma_vector_store(
+    chunks: list[Document], settings: RAGSettings | None = None
+) -> Chroma:
+    """Create an in-memory Chroma index with Ollama dense embeddings."""
     if not chunks:
         raise ValueError("Cannot create a vector store without document chunks.")
     settings = settings or RAGSettings()
     embeddings = OllamaEmbeddings(model=settings.embedding_model)
-    # In-memory DB prevents documents from prior pages accumulating as duplicates.
     return Chroma.from_documents(documents=chunks, embedding=embeddings)
 
 
-def build_rag_chain(vector_store: Chroma, settings: RAGSettings | None = None):
+def create_vector_store(chunks: list[Document], settings: RAGSettings | None = None):
+    """Select the configured vector store; Qdrant remains the default."""
     settings = settings or RAGSettings()
+    builders = {
+        "qdrant": create_qdrant_vector_store,
+        "chroma": create_chroma_vector_store,
+    }
+    try:
+        builder = builders[settings.vector_store_provider.lower()]
+    except (AttributeError, KeyError) as error:
+        raise ValueError("vector_store_provider must be 'qdrant' or 'chroma'.") from error
+    return builder(chunks, settings)
+
+
+def _build_rag_chain(vector_store, llm, settings: RAGSettings):
+    """Build the shared retrieval and prompt flow with the selected chat model."""
     retriever = vector_store.as_retriever(search_kwargs={"k": settings.retrieved_documents})
     prompt = ChatPromptTemplate.from_template(
-        """You are a webpage Q&A assistant. Answer only from the provided context.
-            If it does not contain the answer, say: "I don't know based on this webpage."
+        """You are a webpage Q&A assistant.
 
-            Context: {context}
-            Question: {input}"""
+        Answer using the provided context.
+        If the answer is not present in the context, say:
+        "The loaded webpage does not contain information about this."
+
+        Context: {context}
+        Question: {input}"""
     )
-    chain = create_stuff_documents_chain(llm=ChatOllama(model=settings.chat_model), prompt=prompt)
-    return create_retrieval_chain(retriever, chain)
+    answer_chain = create_stuff_documents_chain(llm=llm, prompt=prompt)
+    return create_retrieval_chain(retriever, answer_chain)
+
+
+def build_groq_rag_chain(vector_store, settings: RAGSettings | None = None):
+    """Build the default cloud-backed RAG answer chain."""
+    settings = settings or RAGSettings()
+    llm = ChatGroq(model=settings.chat_model_cloud, temperature=0, max_retries=2)
+    return _build_rag_chain(vector_store, llm, settings)
+
+
+def build_ollama_rag_chain(vector_store, settings: RAGSettings | None = None):
+    """Build the local Ollama RAG answer chain."""
+    settings = settings or RAGSettings()
+    llm = ChatOllama(model=settings.chat_model, temperature=0)
+    return _build_rag_chain(vector_store, llm, settings)
+
+
+def build_rag_chain(vector_store, settings: RAGSettings | None = None):
+    """Select a chat model while keeping the same retrieval and answer behavior."""
+    settings = settings or RAGSettings()
+    builders = {
+        "groq": build_groq_rag_chain,
+        "ollama": build_ollama_rag_chain,
+    }
+    try:
+        builder = builders[settings.chat_provider.lower()]
+    except (AttributeError, KeyError) as error:
+        raise ValueError("chat_provider must be 'groq' or 'ollama'.") from error
+    return builder(vector_store, settings)
 
 
 class WebpageRAGService:
-    """Stateful, per-page backend service for the UI or a future API."""
+    """Stateful, per-page backend service for the UI"""
     def __init__(self, settings: RAGSettings | None = None):
         self.settings = settings or RAGSettings()
         self.documents: list[Document] = []
@@ -165,9 +239,9 @@ class WebpageRAGService:
 
     def ingest(self, url: str) -> list[Document]:
         self.documents = load_webpage(url, self.settings)
-        self._rag_chain = build_rag_chain(
-            create_vector_store(split_documents(self.documents, self.settings), self.settings), self.settings
-        )
+        chunks = split_documents(self.documents, self.settings)
+        vector_store = create_vector_store(chunks, self.settings)
+        self._rag_chain = build_rag_chain(vector_store, self.settings)
         return self.documents
 
     def clear(self) -> None:
