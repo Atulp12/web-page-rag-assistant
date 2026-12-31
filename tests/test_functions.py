@@ -64,7 +64,7 @@ def test_create_vector_store_selects_configured_backend(monkeypatch, provider):
     monkeypatch.setattr(
         functions,
         builder_name,
-        lambda chunks, settings: calls.append((chunks, settings)) or "store",
+        lambda chunks, settings, **kwargs: calls.append((chunks, settings, kwargs)) or "store",
     )
     chunks = [Document(page_content="chunk")]
     settings = functions.RAGSettings(vector_store_provider=provider)
@@ -72,13 +72,16 @@ def test_create_vector_store_selects_configured_backend(monkeypatch, provider):
     result = functions.create_vector_store(chunks, settings)
 
     assert result == "store"
-    assert calls == [(chunks, settings)]
+    expected_kwargs = {"collection_name": "web_page_rag"} if provider == "qdrant" else {}
+    assert calls == [(chunks, settings, expected_kwargs)]
 
 
 def test_create_vector_store_defaults_to_qdrant(monkeypatch):
-    monkeypatch.setattr(functions, "create_qdrant_vector_store", lambda chunks, settings: "qdrant")
+    monkeypatch.setattr(
+        functions, "create_qdrant_vector_store", lambda chunks, settings, collection_name: collection_name
+    )
 
-    assert functions.create_vector_store([Document(page_content="chunk")]) == "qdrant"
+    assert functions.create_vector_store([Document(page_content="chunk")]) == "web_page_rag"
 
 
 def test_create_vector_store_rejects_unknown_backend():
@@ -257,13 +260,47 @@ def test_load_webpage_rejects_pages_over_the_size_limit(monkeypatch):
         functions.load_webpage("example.com/large", functions.RAGSettings(max_page_bytes=10))
 
 
-def test_service_clear_removes_the_loaded_page_and_chain():
+def test_service_clear_removes_the_loaded_page_and_chain(monkeypatch):
     service = functions.WebpageRAGService()
     service.documents = [Document(page_content="content")]
     service._rag_chain = object()
+    service._qdrant_collection_name = "web_page_rag_session"
+    deleted = []
+    monkeypatch.setattr(functions, "delete_qdrant_collection", deleted.append)
 
     service.clear()
 
     assert service.documents == []
+    assert deleted == ["web_page_rag_session"]
+    assert service._qdrant_collection_name is None
     with pytest.raises(ValueError, match="Load a webpage"):
         service.ask("A question")
+
+
+def test_service_replaces_previous_qdrant_collection(monkeypatch):
+    service = functions.WebpageRAGService()
+    monkeypatch.setattr(
+        functions,
+        "load_webpage",
+        lambda url, _settings: [Document(page_content=url, metadata={"source": url})],
+    )
+    monkeypatch.setattr(functions, "split_documents", lambda documents, _settings: documents)
+    collection_names = []
+    monkeypatch.setattr(
+        functions,
+        "create_vector_store",
+        lambda chunks, _settings, collection_name: collection_names.append(collection_name) or object(),
+    )
+    monkeypatch.setattr(functions, "build_rag_chain", lambda store, _settings: store)
+    deleted = []
+    monkeypatch.setattr(functions, "delete_qdrant_collection", deleted.append)
+
+    service.ingest("first-url")
+    first_collection_name = service._qdrant_collection_name
+    service.ingest("second-url")
+
+    assert first_collection_name in collection_names
+    assert service._qdrant_collection_name in collection_names
+    assert service._qdrant_collection_name != first_collection_name
+    assert deleted == [first_collection_name]
+    assert service.documents[0].page_content == "second-url"

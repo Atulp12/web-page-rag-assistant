@@ -8,6 +8,7 @@ import socket
 from dataclasses import dataclass
 from typing import Iterable
 from urllib.parse import urlparse, urlunparse
+from uuid import uuid4
 
 import requests
 from bs4 import BeautifulSoup
@@ -20,6 +21,7 @@ from langchain_ollama import ChatOllama, OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_groq import ChatGroq
 from langchain_qdrant import QdrantVectorStore,FastEmbedSparse,RetrievalMode
+from qdrant_client import QdrantClient
 
 
 class UrlValidationError(ValueError):
@@ -142,7 +144,9 @@ def split_documents(documents: Iterable[Document], settings: RAGSettings | None 
 
 
 def create_qdrant_vector_store(
-    chunks: list[Document], settings: RAGSettings | None = None
+    chunks: list[Document],
+    settings: RAGSettings | None = None,
+    collection_name: str = "web_page_rag",
 ) -> QdrantVectorStore:
     """Create the default hybrid dense and sparse Qdrant index."""
     if not chunks:
@@ -155,13 +159,15 @@ def create_qdrant_vector_store(
         embedding=dense_embeddings,
         sparse_embedding=sparse_embeddings,
         url="http://localhost:6333",
-        collection_name="web_page_rag",
+        collection_name=collection_name,
         retrieval_mode=RetrievalMode.HYBRID,
     )
 
 
 def create_chroma_vector_store(
-    chunks: list[Document], settings: RAGSettings | None = None
+    chunks: list[Document],
+    settings: RAGSettings | None = None,
+    collection_name: str | None = None,
 ) -> Chroma:
     """Create an in-memory Chroma index with Ollama dense embeddings."""
     if not chunks:
@@ -171,7 +177,11 @@ def create_chroma_vector_store(
     return Chroma.from_documents(documents=chunks, embedding=embeddings)
 
 
-def create_vector_store(chunks: list[Document], settings: RAGSettings | None = None):
+def create_vector_store(
+    chunks: list[Document],
+    settings: RAGSettings | None = None,
+    collection_name: str | None = None,
+):
     """Select the configured vector store; Qdrant remains the default."""
     settings = settings or RAGSettings()
     builders = {
@@ -182,7 +192,19 @@ def create_vector_store(chunks: list[Document], settings: RAGSettings | None = N
         builder = builders[settings.vector_store_provider.lower()]
     except (AttributeError, KeyError) as error:
         raise ValueError("vector_store_provider must be 'qdrant' or 'chroma'.") from error
+    if settings.vector_store_provider.lower() == "qdrant":
+        return builder(chunks, settings, collection_name=collection_name or "web_page_rag")
     return builder(chunks, settings)
+
+
+def delete_qdrant_collection(collection_name: str) -> None:
+    """Delete one app-owned Qdrant collection if it still exists."""
+    client = QdrantClient(url="http://localhost:6333", check_compatibility=False)
+    try:
+        if client.collection_exists(collection_name):
+            client.delete_collection(collection_name)
+    finally:
+        client.close()
 
 
 def _build_rag_chain(vector_store, llm, settings: RAGSettings):
@@ -236,18 +258,45 @@ class WebpageRAGService:
         self.settings = settings or RAGSettings()
         self.documents: list[Document] = []
         self._rag_chain = None
+        self._qdrant_collection_name: str | None = None
 
     def ingest(self, url: str) -> list[Document]:
-        self.documents = load_webpage(url, self.settings)
-        chunks = split_documents(self.documents, self.settings)
-        vector_store = create_vector_store(chunks, self.settings)
-        self._rag_chain = build_rag_chain(vector_store, self.settings)
+        documents = load_webpage(url, self.settings)
+        chunks = split_documents(documents, self.settings)
+        next_collection_name = (
+            f"web_page_rag_{uuid4().hex}"
+            if self.settings.vector_store_provider.lower() == "qdrant"
+            else None
+        )
+        try:
+            vector_store = create_vector_store(chunks, self.settings, next_collection_name)
+            next_chain = build_rag_chain(vector_store, self.settings)
+        except Exception:
+            if next_collection_name:
+                delete_qdrant_collection(next_collection_name)
+            raise
+
+        previous_collection_name = self._qdrant_collection_name
+        if previous_collection_name:
+            try:
+                delete_qdrant_collection(previous_collection_name)
+            except Exception:
+                if next_collection_name:
+                    delete_qdrant_collection(next_collection_name)
+                raise
+
+        self.documents = documents
+        self._rag_chain = next_chain
+        self._qdrant_collection_name = next_collection_name
         return self.documents
 
     def clear(self) -> None:
         """Discard the loaded page and its in-memory vector store."""
+        if self._qdrant_collection_name:
+            delete_qdrant_collection(self._qdrant_collection_name)
         self.documents = []
         self._rag_chain = None
+        self._qdrant_collection_name = None
 
     def ask(self, question: str) -> dict:
         if self._rag_chain is None:

@@ -6,7 +6,7 @@ A Retrieval-Augmented Generation (RAG) app that answers questions from one publi
 
 `URL validation → HTML extraction → chunking → embeddings → Qdrant hybrid or Chroma dense retrieval → Groq or Ollama answer`
 
-The vector store is created once when a page is loaded and reused for questions in that browser session. Both chat model variants share the same retriever, prompt, context formatting, and response shape.
+The vector store is created once when a page is loaded and reused for questions in that browser session. Loading a replacement page swaps out the old index; clearing the page removes the active index. Qdrant collections are isolated per app session so cleanup cannot remove another session's page. Both chat model variants share the same retriever, prompt, context formatting, and response shape.
 
 Select the answer provider with `RAGSettings(chat_provider="groq")` (default) or `RAGSettings(chat_provider="ollama")`. Groq uses `chat_model_cloud`; Ollama uses `chat_model`.
 
